@@ -2,14 +2,14 @@
 //! 状態の木を二重連鎖木で保持し、候補を到達ターンごとに管理する。
 
 use super::common::{
-    BeamError, BeamWidthSuggester, MaxCostIndex, NoCandidatesError, ReusableSegtree,
+    BeamBuildHasher, BeamError, BeamWidthSuggester, MaxCostIndex, NoCandidatesError,
+    ReusableSegtree,
 };
-use num_traits::bounds::LowerBounded;
-use rustc_hash::FxHashMap;
+use num::traits::bounds::LowerBounded;
 use std::{
-    collections::{VecDeque, hash_map::Entry},
+    collections::{HashMap, VecDeque, hash_map::Entry},
     fmt::{Debug, Display},
-    hash::Hash,
+    hash::{BuildHasher, Hash},
     marker::PhantomData,
     mem::MaybeUninit,
     ops::{Index, IndexMut},
@@ -182,13 +182,13 @@ pub trait CandidateSet {
     );
 }
 
-struct CandidateSetImpl<'a, A: Action, E: Evaluator, H: BeamHash> {
-    selectors: &'a mut MultiSelector<A, E, H>,
+struct CandidateSetImpl<'a, A: Action, E: Evaluator, H: BeamHash, B> {
+    selectors: &'a mut MultiSelector<A, E, H, B>,
     parent_id: ObjectPoolIndex,
 }
 
-impl<'a, A: Action, E: Evaluator, H: BeamHash> CandidateSetImpl<'a, A, E, H> {
-    fn new(selectors: &'a mut MultiSelector<A, E, H>, parent_id: ObjectPoolIndex) -> Self {
+impl<'a, A: Action, E: Evaluator, H: BeamHash, B> CandidateSetImpl<'a, A, E, H, B> {
+    fn new(selectors: &'a mut MultiSelector<A, E, H, B>, parent_id: ObjectPoolIndex) -> Self {
         Self {
             selectors,
             parent_id,
@@ -196,7 +196,9 @@ impl<'a, A: Action, E: Evaluator, H: BeamHash> CandidateSetImpl<'a, A, E, H> {
     }
 }
 
-impl<'a, A: Action, E: Evaluator, H: BeamHash> CandidateSet for CandidateSetImpl<'a, A, E, H> {
+impl<A: Action, E: Evaluator, H: BeamHash, B: BuildHasher + Clone> CandidateSet
+    for CandidateSetImpl<'_, A, E, H, B>
+{
     type Action = A;
     type Evaluator = E;
     type Hash = H;
@@ -223,7 +225,7 @@ impl<'a, A: Action, E: Evaluator, H: BeamHash> CandidateSet for CandidateSetImpl
 /// 未完了候補を内部容量まで保持し、木へ追加する直前にビーム幅まで絞る。
 /// 同じ到達ターン・ハッシュ値ではコストが小さいほうを残す。
 /// 完了候補は別に全件保持する。
-struct NodeSelector<A: Action, E: Evaluator, H: BeamHash> {
+struct NodeSelector<A: Action, E: Evaluator, H: BeamHash, B = BeamBuildHasher> {
     /// 実際に次のターンへ渡す候補数の上限。
     beam_width: usize,
     /// セグ木上で保持する候補容量。beam_width以上の2冪を保つ。
@@ -233,7 +235,7 @@ struct NodeSelector<A: Action, E: Evaluator, H: BeamHash> {
     /// 実際に候補を列挙する直前だけbeam_width個に絞る。
     segtree_width: usize,
     candidates: Vec<Candidate<A, E, H>>,
-    hash_to_index: FxHashMap<H, usize>,
+    hash_to_index: HashMap<H, usize, B>,
     costs: Vec<(E::Cost, usize)>,
     /// セグメント木を削除可能な優先度付きキューとして使う
     cost_segtree: Option<ReusableSegtree<MaxCostIndex<E::Cost>>>,
@@ -241,8 +243,8 @@ struct NodeSelector<A: Action, E: Evaluator, H: BeamHash> {
     spare_segtree: Option<ReusableSegtree<MaxCostIndex<E::Cost>>>,
 }
 
-impl<A: Action, E: Evaluator, H: BeamHash> NodeSelector<A, E, H> {
-    fn new(beam_width: usize) -> Self {
+impl<A: Action, E: Evaluator, H: BeamHash, B: BuildHasher> NodeSelector<A, E, H, B> {
+    fn new(beam_width: usize, hash_builder: B) -> Self {
         let segtree_width = beam_width.next_power_of_two();
         let candidates = Vec::with_capacity(segtree_width);
         let costs = Vec::with_capacity(segtree_width);
@@ -251,7 +253,7 @@ impl<A: Action, E: Evaluator, H: BeamHash> NodeSelector<A, E, H> {
             beam_width,
             segtree_width,
             candidates,
-            hash_to_index: FxHashMap::default(),
+            hash_to_index: HashMap::with_hasher(hash_builder),
             costs,
             cost_segtree: None,
             spare_segtree: None,
@@ -410,17 +412,19 @@ impl<A: Action, E: Evaluator, H: BeamHash> NodeSelector<A, E, H> {
     }
 }
 
-struct MultiSelector<A: Action, E: Evaluator, H: BeamHash> {
+struct MultiSelector<A: Action, E: Evaluator, H: BeamHash, B> {
+    hash_builder: B,
     max_step: usize,
     beam_width: usize,
-    selectors: VecDeque<NodeSelector<A, E, H>>,
+    selectors: VecDeque<NodeSelector<A, E, H, B>>,
 }
 
-impl<A: Action, E: Evaluator, H: BeamHash> MultiSelector<A, E, H> {
-    fn new(max_beam_width: usize) -> Self {
+impl<A: Action, E: Evaluator, H: BeamHash, B: BuildHasher + Clone> MultiSelector<A, E, H, B> {
+    fn new(max_beam_width: usize, hash_builder: B) -> Self {
         let selectors = VecDeque::new();
 
         Self {
+            hash_builder,
             max_step: 1,
             beam_width: max_beam_width,
             selectors,
@@ -436,7 +440,10 @@ impl<A: Action, E: Evaluator, H: BeamHash> MultiSelector<A, E, H> {
         // 真のbeam_widthだけが変わり得るので、内部セグ木容量を別に持って
         // 必要なときだけ拡張する。
         while self.selectors.len() < step + 1 {
-            self.selectors.push_back(NodeSelector::new(self.beam_width));
+            self.selectors.push_back(NodeSelector::new(
+                self.beam_width,
+                self.hash_builder.clone(),
+            ));
         }
 
         if self.selectors[step - 1].push(candidate, is_finished) {
@@ -448,12 +455,12 @@ impl<A: Action, E: Evaluator, H: BeamHash> MultiSelector<A, E, H> {
         self.max_step = 1;
     }
 
-    fn pop_selector(&mut self) -> Option<NodeSelector<A, E, H>> {
+    fn pop_selector(&mut self) -> Option<NodeSelector<A, E, H, B>> {
         self.selectors.pop_front()
     }
 
     /// selectorを使い回す
-    fn push_selector(&mut self, selector: NodeSelector<A, E, H>) {
+    fn push_selector(&mut self, selector: NodeSelector<A, E, H, B>) {
         self.selectors.push_back(selector);
     }
 
@@ -542,9 +549,9 @@ impl<S: State> BeamTree<S> {
     }
 
     /// 状態を更新しながら深さ優先探索を行い、次のノードの候補を全てselectorに追加する
-    fn dfs(
+    fn dfs<B: BuildHasher + Clone>(
         &mut self,
-        selectors: &mut MultiSelector<S::Action, S::Evaluator, S::Hash>,
+        selectors: &mut MultiSelector<S::Action, S::Evaluator, S::Hash, B>,
         turn: usize,
     ) -> Result<(), BeamError> {
         self.remove_useless_nodes(turn)?;
@@ -762,16 +769,40 @@ impl<S: State> BeamTree<S> {
 /// - `BeamHash`: 重複判定に使う値のマーカートレイト（`u8`・`u16`・`u32`・`u64` は実装済み）
 /// - `Action`: 状態遷移を行うためのアクションを表す構造体
 /// - `BeamWidthSuggester`: ビーム幅を提案するトレイト。既存の固定幅・自動調整の実装を利用可能。
-pub struct BeamSearch<W: BeamWidthSuggester> {
+pub struct BeamSearch<W: BeamWidthSuggester, B = BeamBuildHasher> {
+    hash_builder: B,
     beam_width_suggester: W,
     max_turn: usize,
 }
 
 impl<W: BeamWidthSuggester> BeamSearch<W> {
+    /// 整数キー向けの既定のハッシャーでビーム探索を構築する。
+    ///
+    /// ハッシャーを指定する場合は [`BeamSearch::with_hasher`](Self::with_hasher) を使う。
     pub fn new(beam_width_suggester: W, max_turn: usize) -> Self {
+        Self::with_hasher(beam_width_suggester, max_turn, BeamBuildHasher::default())
+    }
+}
+
+impl<W: BeamWidthSuggester, B: BuildHasher + Clone> BeamSearch<W, B> {
+    /// 候補の重複判定に使うハッシャーを指定する。
+    ///
+    /// AtCoder などで `rustc_hash` が使える場合の例。
+    ///
+    /// ```
+    /// use cp_lib_rs::beam::{common::FixedBeamWidthSuggester, multi_turn::BeamSearch};
+    ///
+    /// let beam = BeamSearch::with_hasher(
+    ///     FixedBeamWidthSuggester::new(4500),
+    ///     10_000,
+    ///     rustc_hash::FxBuildHasher,
+    /// );
+    /// ```
+    pub fn with_hasher(beam_width_suggester: W, max_turn: usize, hash_builder: B) -> Self {
         assert!(max_turn > 0, "Max turn must be greater than 0.");
 
         Self {
+            hash_builder,
             beam_width_suggester,
             max_turn,
         }
@@ -794,7 +825,8 @@ impl<W: BeamWidthSuggester> BeamSearch<W> {
     ) -> Result<Vec<S::Action>, BeamError> {
         let (evaluator, hash) = state.make_initial_node();
         let mut tree = BeamTree::new(state, Node::new_root(S::Action::default(), evaluator, hash));
-        let mut selectors = MultiSelector::new(self.beam_width_suggester.max_width());
+        let mut selectors =
+            MultiSelector::new(self.beam_width_suggester.max_width(), self.hash_builder);
 
         for turn in 0..self.max_turn {
             let beam_width = self.beam_width_suggester.suggest();
@@ -1313,7 +1345,8 @@ mod tests {
 
     #[test]
     fn node_selector_reuses_tree_across_full_and_partial_turns() {
-        let mut selector: NodeSelector<TestAction, TestEvaluator, u64> = NodeSelector::new(1);
+        let mut selector: NodeSelector<TestAction, TestEvaluator, u64> =
+            NodeSelector::new(1, BeamBuildHasher::default());
         for (width, count) in [
             (9usize, 40usize),
             (2, 1),
@@ -1389,7 +1422,8 @@ mod tests {
 
     #[test]
     fn node_selector_removes_stale_hash_when_replacing_worst_candidate() {
-        let mut selector: NodeSelector<TestAction, TestEvaluator, u64> = NodeSelector::new(2);
+        let mut selector: NodeSelector<TestAction, TestEvaluator, u64> =
+            NodeSelector::new(2, BeamBuildHasher::default());
 
         selector.push(
             Candidate::new(
@@ -1501,7 +1535,8 @@ mod tests {
 
     #[test]
     fn node_selector_keeps_power_of_two_capacity_and_prunes_on_drain() {
-        let mut selector: NodeSelector<TestAction, TestEvaluator, u64> = NodeSelector::new(3);
+        let mut selector: NodeSelector<TestAction, TestEvaluator, u64> =
+            NodeSelector::new(3, BeamBuildHasher::default());
         assert_eq!(selector.segtree_width, 4);
 
         for (cost, hash) in [(10, 10), (20, 20), (30, 30), (40, 40)] {

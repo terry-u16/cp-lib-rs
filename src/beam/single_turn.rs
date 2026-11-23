@@ -2,14 +2,14 @@
 //!
 //! 1ターン先にしか遷移できない代わりに高速
 use super::common::{
-    BeamError, BeamWidthSuggester, MaxCostIndex, NoCandidatesError, ReusableSegtree,
+    BeamBuildHasher, BeamError, BeamWidthSuggester, MaxCostIndex, NoCandidatesError,
+    ReusableSegtree,
 };
-use num_traits::bounds::LowerBounded;
-use rustc_hash::FxHashMap;
+use num::traits::bounds::LowerBounded;
 use std::{
-    collections::hash_map::Entry,
+    collections::{HashMap, hash_map::Entry},
     fmt::{Debug, Display},
-    hash::Hash,
+    hash::{BuildHasher, Hash},
     marker::PhantomData,
     time::Instant,
 };
@@ -112,13 +112,13 @@ pub trait CandidateSet {
     );
 }
 
-struct CandidateSetImpl<'a, A: Action, E: Evaluator, H: BeamHash> {
-    selector: &'a mut NodeSelector<A, E, H>,
+struct CandidateSetImpl<'a, A: Action, E: Evaluator, H: BeamHash, B> {
+    selector: &'a mut NodeSelector<A, E, H, B>,
     parent_id: ParentId,
 }
 
-impl<'a, A: Action, E: Evaluator, H: BeamHash> CandidateSetImpl<'a, A, E, H> {
-    fn new(selector: &'a mut NodeSelector<A, E, H>, parent_id: ParentId) -> Self {
+impl<'a, A: Action, E: Evaluator, H: BeamHash, B> CandidateSetImpl<'a, A, E, H, B> {
+    fn new(selector: &'a mut NodeSelector<A, E, H, B>, parent_id: ParentId) -> Self {
         Self {
             selector,
             parent_id,
@@ -126,7 +126,9 @@ impl<'a, A: Action, E: Evaluator, H: BeamHash> CandidateSetImpl<'a, A, E, H> {
     }
 }
 
-impl<'a, A: Action, E: Evaluator, H: BeamHash> CandidateSet for CandidateSetImpl<'a, A, E, H> {
+impl<A: Action, E: Evaluator, H: BeamHash, B: BuildHasher> CandidateSet
+    for CandidateSetImpl<'_, A, E, H, B>
+{
     type Action = A;
     type Evaluator = E;
     type Hash = H;
@@ -149,10 +151,10 @@ impl<'a, A: Action, E: Evaluator, H: BeamHash> CandidateSet for CandidateSetImpl
 /// ノードの候補から実際に追加するものを選ぶ構造体
 /// 未完了候補をビーム幅まで保持し、同じハッシュ値ではコストが小さいほうを残す。
 /// 完了候補は別に全件保持する。
-struct NodeSelector<A: Action, E: Evaluator, H: BeamHash> {
+struct NodeSelector<A: Action, E: Evaluator, H: BeamHash, B = BeamBuildHasher> {
     beam_width: usize,
     candidates: Vec<Candidate<A, E, H>>,
-    hash_to_index: FxHashMap<H, usize>,
+    hash_to_index: HashMap<H, usize, B>,
     costs: Vec<(E::Cost, usize)>,
     /// セグメント木を削除可能な優先度付きキューとして使う
     cost_segtree: Option<ReusableSegtree<MaxCostIndex<E::Cost>>>,
@@ -160,15 +162,15 @@ struct NodeSelector<A: Action, E: Evaluator, H: BeamHash> {
     spare_segtree: Option<ReusableSegtree<MaxCostIndex<E::Cost>>>,
 }
 
-impl<A: Action, E: Evaluator, H: BeamHash> NodeSelector<A, E, H> {
-    fn new(max_beam_width: usize) -> Self {
+impl<A: Action, E: Evaluator, H: BeamHash, B: BuildHasher> NodeSelector<A, E, H, B> {
+    fn new(max_beam_width: usize, hash_builder: B) -> Self {
         let candidates = Vec::with_capacity(max_beam_width);
         let costs = Vec::with_capacity(max_beam_width);
 
         Self {
             beam_width: max_beam_width,
             candidates,
-            hash_to_index: FxHashMap::default(),
+            hash_to_index: HashMap::with_hasher(hash_builder),
             costs,
             cost_segtree: None,
             spare_segtree: None,
@@ -330,7 +332,7 @@ impl<E: Evaluator, H: BeamHash, S: State<Evaluator = E, Hash = H, Action = A>, A
     }
 
     /// 状態を更新しながら深さ優先探索を行い、次のノードの候補を全てselectorに追加する
-    fn dfs(&mut self, selector: &mut NodeSelector<A, E, H>) {
+    fn dfs<B: BuildHasher>(&mut self, selector: &mut NodeSelector<A, E, H, B>) {
         if self.current_tour.is_empty() {
             // 最初のターン
             let (evaluator, hash) = self.state.make_initial_node();
@@ -500,16 +502,40 @@ impl TourStep {
 /// - `BeamHash`: 重複判定に使う値のマーカートレイト（`u8`・`u16`・`u32`・`u64` は実装済み）
 /// - `Action`: 状態遷移を行うためのアクションを表す構造体
 /// - `BeamWidthSuggester`: ビーム幅を提案するトレイト。既存の固定幅・自動調整の実装を利用可能。
-pub struct BeamSearch<W: BeamWidthSuggester> {
+pub struct BeamSearch<W: BeamWidthSuggester, B = BeamBuildHasher> {
+    hash_builder: B,
     beam_width_suggester: W,
     max_turn: usize,
 }
 
 impl<W: BeamWidthSuggester> BeamSearch<W> {
+    /// 整数キー向けの既定のハッシャーでビーム探索を構築する。
+    ///
+    /// ハッシャーを指定する場合は [`BeamSearch::with_hasher`](Self::with_hasher) を使う。
     pub fn new(beam_width_suggester: W, max_turn: usize) -> Self {
+        Self::with_hasher(beam_width_suggester, max_turn, BeamBuildHasher::default())
+    }
+}
+
+impl<W: BeamWidthSuggester, B: BuildHasher> BeamSearch<W, B> {
+    /// 候補の重複判定に使うハッシャーを指定する。
+    ///
+    /// AtCoder などで `rustc_hash` が使える場合の例。
+    ///
+    /// ```
+    /// use cp_lib_rs::beam::{common::FixedBeamWidthSuggester, single_turn::BeamSearch};
+    ///
+    /// let beam = BeamSearch::with_hasher(
+    ///     FixedBeamWidthSuggester::new(4500),
+    ///     10_000,
+    ///     rustc_hash::FxBuildHasher,
+    /// );
+    /// ```
+    pub fn with_hasher(beam_width_suggester: W, max_turn: usize, hash_builder: B) -> Self {
         assert!(max_turn > 0, "Max turn must be greater than 0.");
 
         Self {
+            hash_builder,
             beam_width_suggester,
             max_turn,
         }
@@ -531,7 +557,8 @@ impl<W: BeamWidthSuggester> BeamSearch<W> {
         mut callbacks: Vec<Box<dyn BeamCallback<State = S> + 'a>>,
     ) -> Result<Vec<S::Action>, BeamError> {
         let mut tree = BeamTree::new(state, self.beam_width_suggester.max_width());
-        let mut selector = NodeSelector::new(self.beam_width_suggester.max_width());
+        let mut selector =
+            NodeSelector::new(self.beam_width_suggester.max_width(), self.hash_builder);
 
         for turn in 0..self.max_turn {
             let beam_width = self.beam_width_suggester.suggest();
@@ -766,7 +793,8 @@ mod tests {
 
     #[test]
     fn node_selector_reuses_tree_across_full_and_partial_turns() {
-        let mut selector: NodeSelector<TestAction, TestEvaluator, u64> = NodeSelector::new(1);
+        let mut selector: NodeSelector<TestAction, TestEvaluator, u64> =
+            NodeSelector::new(1, BeamBuildHasher::default());
         for (width, count) in [
             (9usize, 40usize),
             (2, 1),
@@ -814,7 +842,8 @@ mod tests {
 
     #[test]
     fn node_selector_removes_stale_hash_when_replacing_worst_candidate() {
-        let mut selector: NodeSelector<TestAction, TestEvaluator, u64> = NodeSelector::new(2);
+        let mut selector: NodeSelector<TestAction, TestEvaluator, u64> =
+            NodeSelector::new(2, BeamBuildHasher::default());
 
         selector.push(
             Candidate::new(TestAction, TestEvaluator(10), 1, ParentId(0)),
