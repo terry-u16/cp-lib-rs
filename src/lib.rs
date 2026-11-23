@@ -7,5 +7,6 @@ pub mod graph;
 pub mod grid;
 pub mod modint;
 pub mod numerics;
+pub mod rand_yuki;
 pub mod random;
 pub mod util;
